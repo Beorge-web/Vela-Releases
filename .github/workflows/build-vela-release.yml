@@ -1,0 +1,264 @@
+name: Build Vela release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Vela version without the v prefix (for example, 0.2.10)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+  WORK_NOTIFICATIONS_VERSION: ${{ inputs.version }}
+  VELA_RELEASE_REPOSITORY: https://github.com/Beorge-web/Vela-Releases
+
+jobs:
+  verify:
+    name: Verify private source and release contracts
+    runs-on: ubuntu-24.04
+    outputs:
+      source_sha: ${{ steps.source_commit.outputs.sha }}
+    steps:
+      - name: Check out private Vela tag
+        uses: actions/checkout@v7
+        with:
+          repository: Beorge-web/Vela
+          ref: v${{ inputs.version }}
+          ssh-key: ${{ secrets.VELA_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: Record private source commit
+        id: source_commit
+        shell: bash
+        run: printf 'sha=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+
+      - name: Restore tools and solution
+        run: |
+          dotnet tool restore
+          dotnet restore WorkNotifications.sln
+
+      - name: Audit NuGet dependencies
+        run: dotnet list WorkNotifications.sln package --vulnerable --include-transitive
+
+      - name: Scan tracked files for secrets
+        run: node scripts/security-check.mjs
+
+      - name: Test repository scripts
+        run: |
+          node --test scripts/security-check.test.mjs
+          node scripts/finish-handoff.test.mjs
+          node scripts/ui-layout-contracts.test.mjs
+          node scripts/release.test.mjs
+          node scripts/velopack-contracts.test.mjs
+
+      - name: Build
+        run: dotnet build WorkNotifications.sln --configuration Release --no-restore
+
+      - name: Test
+        run: dotnet test WorkNotifications.sln --configuration Release --no-build
+
+      - name: Verify formatting
+        run: dotnet format WorkNotifications.sln --verify-no-changes --no-restore
+
+  windows-x64:
+    name: Build Windows x64 Velopack release
+    needs: verify
+    runs-on: windows-2025
+    steps:
+      - name: Check out private Vela tag
+        uses: actions/checkout@v7
+        with:
+          repository: Beorge-web/Vela
+          ref: v${{ inputs.version }}
+          ssh-key: ${{ secrets.VELA_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+
+      - name: Restore Velopack CLI
+        run: dotnet tool restore
+
+      - name: Build and smoke-test Velopack release
+        shell: pwsh
+        env:
+          VELA_INCLUDE_REMOTE_HISTORY: "1"
+        run: node scripts/build-windows-velopack.mjs
+
+      - name: Exercise installed two-version update and restart
+        shell: pwsh
+        run: node scripts/smoke-windows-velopack-update.mjs
+
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: Vela-${{ inputs.version }}-win-x64
+          path: artifacts/win-x64/releases/*
+          if-no-files-found: error
+
+  linux-x64:
+    name: Build Linux x64 Velopack AppImage
+    needs: verify
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out private Vela tag
+        uses: actions/checkout@v7
+        with:
+          repository: Beorge-web/Vela
+          ref: v${{ inputs.version }}
+          ssh-key: ${{ secrets.VELA_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+
+      - name: Install AppImage build and desktop runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libsecret-tools libglib2.0-bin xdg-utils libx11-6 libice6 libsm6 libfontconfig1
+
+      - name: Restore Velopack CLI
+        run: dotnet tool restore
+
+      - name: Build and smoke-test AppImage
+        env:
+          VELA_INCLUDE_REMOTE_HISTORY: "1"
+        run: node scripts/build-linux-velopack.mjs
+
+      - name: Upload Linux release assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: Vela-${{ inputs.version }}-linux-x64
+          path: artifacts/linux-x64/releases/*
+          if-no-files-found: error
+
+  macos:
+    name: Build ${{ matrix.runtime }} Velopack release
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runtime: osx-arm64
+            runner: macos-15
+          - runtime: osx-x64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Check out private Vela tag
+        uses: actions/checkout@v7
+        with:
+          repository: Beorge-web/Vela
+          ref: v${{ inputs.version }}
+          ssh-key: ${{ secrets.VELA_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+
+      - name: Restore Velopack CLI
+        run: dotnet tool restore
+
+      - name: Build and smoke-test ad-hoc Velopack release
+        env:
+          WORK_NOTIFICATIONS_RUNTIME: ${{ matrix.runtime }}
+          VELA_INCLUDE_REMOTE_HISTORY: "1"
+        run: node scripts/build-macos-velopack.mjs
+
+      - name: Upload macOS release assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: Vela-${{ inputs.version }}-${{ matrix.runtime }}
+          path: artifacts/${{ matrix.runtime }}/releases/*
+          if-no-files-found: error
+
+  release:
+    name: Publish public GitHub release
+    needs:
+      - verify
+      - windows-x64
+      - linux-x64
+      - macos
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@v7
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Validate feeds, identity and SHA-256 checksums
+        shell: bash
+        run: |
+          release_tag="v${WORK_NOTIFICATIONS_VERSION}"
+
+          for channel in win-x64 linux-x64 osx-arm64 osx-x64; do
+            test -f "release-assets/releases.${channel}.json"
+          done
+          test "$(find release-assets -maxdepth 1 -name 'releases.*.json' | wc -l)" -eq 4
+
+          printf 'RELEASE_TAG=%s\n' "$release_tag" >> "$GITHUB_ENV"
+          printf 'Version: %s\nCommit: %s\nVelopack: 1.2.0\n' \
+            "$release_tag" "${{ needs.verify.outputs.source_sha }}" > release-assets/BUILD_INFO.txt
+          cd release-assets
+          find . -maxdepth 1 -type f ! -name SHA256SUMS -print0 \
+            | sort -z \
+            | xargs -0 sha256sum > SHA256SUMS
+
+      - name: Publish user-facing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REPOSITORY: Beorge-web/Vela-Releases
+        shell: bash
+        run: |
+          release_notes=$(printf '%s\n' \
+            '## Главное в этом выпуске' \
+            '' \
+            'В общих настройках появился переключатель «Минималистичный сайдбар». В этом режиме навигация сохраняет полноценные подписи, но использует спокойный серый цвет для неактивных пунктов, компактные иконки и единые строки высотой 36 DIP. Активный пункт выделяется фоном без изменения геометрии: иконки больше не сдвигаются при выборе.' \
+            '' \
+            'Плашка «Обновление» приведена к тому же компактному ритму: уменьшены её высота, крестик и зоны действий, исправлены наведение и выравнивание. В нижней части настроек отображается точная текущая версия Vela.' \
+            '' \
+            'Vela обновляется прямо из приложения через Velopack. Когда для вашей ОС и архитектуры появляется новая версия, в левом сайдбаре отображается компактная плашка «Обновление». Одно нажатие запускает загрузку с прогрессом; пакет проверяется, безопасно применяется, после чего Vela автоматически перезапускается. Крестик скрывает плашку одним нажатием.' \
+            '' \
+            'База данных, настройки и учётные данные остаются в прежних системных хранилищах и не находятся внутри заменяемых файлов приложения.' \
+            '' \
+            '## Что скачать' \
+            '' \
+            "- **Windows x64:** \`Vela-win-x64-Setup.exe\`. Это основной вариант установки. Пользователям прежней portable-версии нужно один раз запустить Setup; следующие версии будут устанавливаться из Vela. Пока сборка не подписана коммерческим сертификатом, Windows SmartScreen может запросить подтверждение." \
+            "- **Linux x64:** \`Vela-linux-x64.AppImage\`. Формат DEB больше не выпускается. Один раз выдайте файлу право на запуск (\`chmod +x\`) и держите AppImage в доступном для записи месте; далее Vela сможет заменять его при обновлении. Для хранения секретов нужен работающий Secret Service, например GNOME Keyring или KWallet." \
+            "- **macOS Apple Silicon:** \`Vela-${WORK_NOTIFICATIONS_VERSION}-osx-arm64.dmg\`." \
+            "- **macOS Intel:** \`Vela-${WORK_NOTIFICATIONS_VERSION}-osx-x64.dmg\`." \
+            '' \
+            '## Как работают обновления' \
+            '' \
+            '- Vela анонимно проверяет публичные GitHub Releases; GitHub-токен в приложение не встроен.' \
+            '- Для Windows x64, Linux x64, macOS arm64 и macOS x64 используются независимые каналы, поэтому приложение не получит пакет чужой платформы.' \
+            '- Velopack проверяет метаданные и SHA-хеш пакета, защищает обновление межпроцессной блокировкой и не запускает произвольный загруженный файл.' \
+            '- Если обновление не удалось, плашка позволяет повторить попытку или открыть эту страницу релиза для ручной установки.' \
+            '' \
+            '> **macOS:** обновление `.app` реализовано, но сборки остаются экспериментальными и подписываются ad-hoc. Без Apple Developer ID и notarization Gatekeeper может заблокировать первый запуск или обновлённый bundle. В таком случае используйте «Открыть» из контекстного меню либо установите новую версию из DMG вручную.')
+
+          if gh release view "$RELEASE_TAG" --repo "$RELEASE_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/* --repo "$RELEASE_REPOSITORY" --clobber
+            gh release edit "$RELEASE_TAG" --repo "$RELEASE_REPOSITORY" \
+              --title "Vela $RELEASE_TAG" --notes "$release_notes" --latest
+          else
+            gh release create "$RELEASE_TAG" release-assets/* --repo "$RELEASE_REPOSITORY" \
+              --target main --title "Vela $RELEASE_TAG" --notes "$release_notes" --latest
+          fi
