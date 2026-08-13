@@ -58,6 +58,7 @@ jobs:
           node --test scripts/security-check.test.mjs
           node scripts/finish-handoff.test.mjs
           node scripts/ui-layout-contracts.test.mjs
+          node --test scripts/release-notes.test.mjs
           node scripts/release.test.mjs
           node scripts/velopack-contracts.test.mjs
 
@@ -197,6 +198,15 @@ jobs:
       - macos
     runs-on: ubuntu-24.04
     steps:
+      - name: Check out private Vela tag and release history
+        uses: actions/checkout@v7
+        with:
+          repository: Beorge-web/Vela
+          ref: v${{ inputs.version }}
+          ssh-key: ${{ secrets.VELA_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          fetch-depth: 0
+
       - name: Download release assets
         uses: actions/download-artifact@v7
         with:
@@ -221,48 +231,21 @@ jobs:
             | sort -z \
             | xargs -0 sha256sum > SHA256SUMS
 
+      - name: Generate feature release notes
+        shell: bash
+        run: node scripts/release-notes.mjs "$RELEASE_TAG" > "$RUNNER_TEMP/vela-release-notes.md"
+
       - name: Publish user-facing release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_REPOSITORY: Beorge-web/Vela-Releases
         shell: bash
         run: |
-          release_notes=$(printf '%s\n' \
-            '## Главное в этом выпуске' \
-            '' \
-            'Убран устаревший переключатель «Режим разработчика»: обычная Vela больше не предлагает настройку, которая не должна менять поведение пользовательской сборки. Разработка и ручная проверка интерфейса выполняются только в отдельном изолированном клиенте Vela DEV.' \
-            '' \
-            'В Vela DEV возвращены исходные четыре тестовых события и добавлены отдельные проверки системного уведомления и всех состояний плашки обновления: ожидание, загрузка с прогрессом, готовность к перезапуску, ошибка и скрытое состояние. Эти инструменты не обращаются к production-feed, не скачивают пакет и недоступны в обычной Vela.' \
-            '' \
-            'Также усилена совместимость настроек: старое значение режима разработчика безопасно игнорируется и очищается при следующем сохранении, без пересоздания базы и без потери пользовательских данных.' \
-            '' \
-            '## Обновление из Vela' \
-            '' \
-            'Если у вас уже установлена Vela 0.2.10, новая версия появится в компактной плашке «Обновление» в левом сайдбаре. Нажмите её: Vela загрузит проверенный Velopack-пакет, покажет прогресс, безопасно применит обновление и автоматически перезапустится. Ручная установка нужна только как запасной вариант при ошибке.' \
-            '' \
-            'База данных, настройки и учётные данные остаются в прежних системных хранилищах и не находятся внутри заменяемых файлов приложения.' \
-            '' \
-            '## Что скачать' \
-            '' \
-            "- **Windows x64:** \`Vela-win-x64-Setup.exe\`. Это основной вариант установки. Пользователям прежней portable-версии нужно один раз запустить Setup; следующие версии будут устанавливаться из Vela. Пока сборка не подписана коммерческим сертификатом, Windows SmartScreen может запросить подтверждение." \
-            "- **Linux x64:** \`Vela-linux-x64.AppImage\`. Формат DEB больше не выпускается. Один раз выдайте файлу право на запуск (\`chmod +x\`) и держите AppImage в доступном для записи месте; далее Vela сможет заменять его при обновлении. Для хранения секретов нужен работающий Secret Service, например GNOME Keyring или KWallet." \
-            "- **macOS Apple Silicon:** \`Vela-${WORK_NOTIFICATIONS_VERSION}-osx-arm64.dmg\`." \
-            "- **macOS Intel:** \`Vela-${WORK_NOTIFICATIONS_VERSION}-osx-x64.dmg\`." \
-            '' \
-            '## Как работают обновления' \
-            '' \
-            '- Vela анонимно проверяет публичные GitHub Releases; GitHub-токен в приложение не встроен.' \
-            '- Для Windows x64, Linux x64, macOS arm64 и macOS x64 используются независимые каналы, поэтому приложение не получит пакет чужой платформы.' \
-            '- Velopack проверяет метаданные и SHA-хеш пакета, защищает обновление межпроцессной блокировкой и не запускает произвольный загруженный файл.' \
-            '- Если обновление не удалось, плашка позволяет повторить попытку или открыть эту страницу релиза для ручной установки.' \
-            '' \
-            '> **macOS:** обновление `.app` реализовано, но сборки остаются экспериментальными и подписываются ad-hoc. Без Apple Developer ID и notarization Gatekeeper может заблокировать первый запуск или обновлённый bundle. В таком случае используйте «Открыть» из контекстного меню либо установите новую версию из DMG вручную.')
-
           if gh release view "$RELEASE_TAG" --repo "$RELEASE_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" release-assets/* --repo "$RELEASE_REPOSITORY" --clobber
             gh release edit "$RELEASE_TAG" --repo "$RELEASE_REPOSITORY" \
-              --title "Vela $RELEASE_TAG" --notes "$release_notes" --latest
+              --title "Vela $RELEASE_TAG" --notes-file "$RUNNER_TEMP/vela-release-notes.md" --latest
           else
             gh release create "$RELEASE_TAG" release-assets/* --repo "$RELEASE_REPOSITORY" \
-              --target main --title "Vela $RELEASE_TAG" --notes "$release_notes" --latest
+              --target main --title "Vela $RELEASE_TAG" --notes-file "$RUNNER_TEMP/vela-release-notes.md" --latest
           fi
