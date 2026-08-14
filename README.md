@@ -27,3 +27,9 @@ on an ephemeral GitHub-hosted runner using a dedicated read-only deploy key.
 Only compiled Velopack packages, platform-specific update feeds, checksums and
 build metadata are uploaded here. The private source checkout and its key are
 removed with the runner after the job finishes.
+
+Each version is serialized by a version-specific concurrency group and an
+already-published tag is rejected before platform runners start. Platform jobs
+use one-day transfer artifacts only; after the permanent GitHub Release is
+published, the workflow deletes those intermediate copies while preserving all
+release assets and checksums.
