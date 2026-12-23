@@ -133,7 +133,7 @@ jobs:
   linux-x64:
     name: Build Linux x64 Velopack AppImage
     needs: verify
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     steps:
       - name: Check out private Vela tag
         uses: actions/checkout@v7
@@ -151,7 +151,7 @@ jobs:
       - name: Install AppImage build and desktop runtime dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install --yes libsecret-tools libglib2.0-bin xdg-utils libx11-6 libice6 libsm6 libfontconfig1
+          sudo apt-get install --yes binutils libsecret-tools libglib2.0-bin xdg-utils libx11-6 libice6 libsm6 libfontconfig1
 
       - name: Restore Velopack CLI
         run: dotnet tool restore
@@ -160,6 +160,48 @@ jobs:
         env:
           VELA_INCLUDE_REMOTE_HISTORY: "1"
         run: node scripts/build-linux-velopack.mjs
+
+      - name: Smoke-test AppImage on Debian 12 without system secret-tool
+        shell: bash
+        run: |
+          docker run --rm --cap-add=IPC_LOCK \
+            -v "$PWD/artifacts/linux-x64/releases:/releases:ro" \
+            debian:12 bash -euo pipefail -c '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends \
+                dbus-x11 gnome-keyring xvfb xauth \
+                libx11-6 libice6 libsm6 libfontconfig1 libfreetype6 ca-certificates >/dev/null
+              test ! -e /usr/bin/secret-tool
+              export HOME=/tmp/vela-home
+              export WorkNotifications__DataDirectory=/tmp/vela-e2e-data
+              mkdir -p "$HOME/.local/share/keyrings" "$WorkNotifications__DataDirectory"
+              printf "default\n" > "$HOME/.local/share/keyrings/default"
+              printf "[keyring]\ndisplay-name=default\nctime=1700000000\nmtime=1700000000\nlock-on-idle=false\nlock-after=false\n" > "$HOME/.local/share/keyrings/default.keyring"
+              chmod 700 "$HOME/.local/share/keyrings"
+              chmod 600 "$HOME/.local/share/keyrings/default" "$HOME/.local/share/keyrings/default.keyring"
+              dbus-run-session -- bash -euo pipefail -c '\''
+                eval "$(printf "\n" | gnome-keyring-daemon --unlock --start --components=secrets 2>/dev/null || true)"
+                for phase in cold warm; do
+                  log="/tmp/vela-${phase}.log"
+                  set +e
+                  timeout -s INT 10s xvfb-run -a /releases/Vela-linux-x64.AppImage --appimage-extract-and-run >"$log" 2>&1
+                  rc=$?
+                  set -e
+                  if grep -qE "Unhandled exception|Hosting failed to start" "$log"; then
+                    cat "$log"
+                    exit 1
+                  fi
+                  if [ "$rc" -ne 124 ] && [ "$rc" -ne 130 ] && [ "$rc" -ne 0 ]; then
+                    cat "$log"
+                    exit 1
+                  fi
+                  grep -q "SQLite database initialized" "$log"
+                  grep -q "Application started" "$log"
+                done
+                test -s "$WorkNotifications__DataDirectory/work-notifications.db"
+              '\''
+            '
 
       - name: Upload Linux release assets
         uses: actions/upload-artifact@v7

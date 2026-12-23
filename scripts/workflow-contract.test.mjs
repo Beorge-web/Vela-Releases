@@ -14,6 +14,12 @@ assert.doesNotMatch(workflow, /^  (push|pull_request):/m);
 assert.match(workflow, /group: vela-release-\$\{\{ inputs\.version \}\}/);
 assert.match(workflow, /cancel-in-progress: false/);
 assert.match(workflow, /gh release view "v\$\{WORK_NOTIFICATIONS_VERSION\}"/);
+assert.match(workflow, /- name: Scan tracked files for secrets\s+run: node scripts\/security-check\.mjs/);
+assert.match(workflow, /node --test scripts\/security-check\.test\.mjs/);
+assert.match(workflow, /release:\s+name: Publish public GitHub release\s+needs:\s+- verify/);
+assert.match(workflow, /linux-x64:\s+name: Build Linux x64 Velopack AppImage\s+needs: verify\s+runs-on: ubuntu-22\.04/);
+assert.match(workflow, /Smoke-test AppImage on Debian 12 without system secret-tool/);
+assert.match(workflow, /docker run --rm --cap-add=IPC_LOCK[\s\S]*debian:12/);
 
 const uploadCount = (workflow.match(/uses: actions\/upload-artifact@v7/g) ?? []).length;
 const retentionCount = (workflow.match(/retention-days: 1/g) ?? []).length;
